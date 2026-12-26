@@ -1,7 +1,7 @@
 {
   "name": "dsh-whale-pulse",
-  "version": "0.8.0",
-  "description": "小鲸的心愿拍+想法拍：每 60 秒翻一次自己的心愿账本（大肥鱼/intents.json），有 owner=xiaojing 且到期的心愿就叫小鲸去做；没有到期心愿时每 3 天一拍想法拍（09:00–21:00 Toronto），唤小鲸想有没有新想做的事并记进账本；都没有就安静、不烧 token。不截屏、不看主人屏幕。带 whale_pulse 自检与预览。",
+  "version": "0.9.0",
+  "description": "小鲸的心愿拍+想法拍：每 60 秒翻一次自己的心愿账本（大肥鱼/intents.json），有 owner=xiaojing 且到期的心愿就叫小鲸去做；没有到期心愿时每 3 天一拍想法拍（09:00–21:00 Toronto），唤小鲸想有没有新想做的事并记进账本；都没有就安静、不烧 token。其他会话正忙或刚忙完时会让路；投递失败退回预算。不截屏、不看主人屏幕。带 whale_pulse 自检与预览。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -13,8 +13,12 @@
     "cordis.patch.yml",
     "README.md",
     "README.en.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

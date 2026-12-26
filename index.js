@@ -204,6 +204,8 @@ function dueWishes(intents, now, notified) {
 
 const HEARTBEAT_DAILY_BUDGET = 6; // 一天最多自动叫醒 6 次，只是硬上限
 const DELIVERY_COOLDOWN_MS = 30_000;
+const DELIVERY_FAILURE_BACKOFF_MS = 5 * 60_000; // 投递失败退回预算后，隔 5 分钟再试，别每分钟拍门
+const OTHER_SESSION_QUIET_MS = 3 * 60_000; // 别的会话正忙或刚忙完时先让路，安静 3 分钟再叫
 const REWAKE_GAP_MS = 3 * 3600_000; // 同一条心愿叫过一次后，3 小时内不重复叫
 const HEARTBEAT_SESSION_TITLE = '小鲸心跳';
 const HEARTBEAT_WORKSPACE = process.env.DSH_WORKSPACE || 'D:\\DSH_DATA';
@@ -285,6 +287,114 @@ async function sessionBusy(ctx, sessionId, lifeSignal) {
   return Boolean(st && (st.running || queued > 0));
 }
 
+/** 投递失败后别急着丢掉会话记录：只有列表里确实找不到它，才清掉让下一拍重建。 */
+async function forgetHeartbeatIfMissing(ctx, sessionId, lifeSignal) {
+  const sc = ctx.get('sessionController');
+  if (!sc || typeof sc.list !== 'function') return;
+  let listed;
+  try {
+    listed = await sc.list({}, combineSignals(10_000, lifeSignal));
+  } catch {
+    return; // 列表读不到：保留原会话，重试时还找它
+  }
+  const items = Array.isArray(listed?.items) ? listed.items : [];
+  if (items.some((it) => it && it.sessionId === sessionId)) return;
+  const s = loadState();
+  if (s.heartbeatSessionId === sessionId) {
+    s.heartbeatSessionId = '';
+    saveState(s);
+  }
+}
+
+/**
+ * 看一眼除心跳会话以外的条目：有会话在跑，或 3 分钟内被用户推进过，就叫“别人还在忙”。
+ * updatedAt 只反映最近一条用户消息；助手刚结束的长轮靠 tick 每次看到 running 记下的
+ * runtime.lastOtherActiveAt 来兜底，所以忙完还要再等一段安静期。
+ */
+function otherActivityState(items, selfId, now, runtime) {
+  let running = false;
+  let recent = false;
+  const cutoff = now - OTHER_SESSION_QUIET_MS;
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== 'object' || item.sessionId === selfId) continue;
+    if (item.running === true) { running = true; break; }
+    const u = Number(item.updatedAt);
+    if (Number.isFinite(u) && u <= now && u > cutoff) recent = true;
+  }
+  if (runtime && (running || recent)) runtime.lastOtherActiveAt = now;
+  const last = Number(runtime?.lastOtherActiveAt) || 0;
+  const cooling = last > 0 && now >= last && now - last < OTHER_SESSION_QUIET_MS;
+  return { running, recent, cooling, last };
+}
+
+async function otherSessionBlocker(ctx, selfId, runtime, now, lifeSignal) {
+  const sc = ctx.get('sessionController');
+  if (!sc || typeof sc.list !== 'function') return null;
+  let listed;
+  try {
+    listed = await sc.list({}, combineSignals(10_000, lifeSignal));
+  } catch {
+    // 列表读不到时不擅自认定主人闲着，也不把到期心愿吞掉：这一分钟先不动，下一拍再看
+    return { reason: 'unknown' };
+  }
+  const state = otherActivityState(Array.isArray(listed?.items) ? listed.items : [], selfId, now, runtime);
+  if (state.running) return { reason: 'running' };
+  if (state.recent) return { reason: 'recent' };
+  if (state.cooling) return { reason: 'cooling' };
+  return null;
+}
+
+function otherBlockerReason(blocker) {
+  if (blocker.reason === 'running') return '其他会话正在运行，这一拍先让路';
+  if (blocker.reason === 'recent') return '其他会话刚有动静，这一拍先让路';
+  if (blocker.reason === 'cooling') return `其他会话刚忙完，安静 ${Math.round(OTHER_SESSION_QUIET_MS / 60_000)} 分钟后再拍`;
+  return '会话列表暂时读不到，这一拍先不叫';
+}
+
+/** 投递失败/被取消时，把这次预留的预算、通知时间、想法拍起点原样退回。 */
+function refundWakeReservation({ before, attemptedAt, today, dueIds = [], ideaAdjusted = false, testSlotKey = '', backoff = true }) {
+  let s;
+  try {
+    s = structuredClone(loadStateChecked());
+  } catch {
+    return false;
+  }
+  const beforeDays = before.pwDays && typeof before.pwDays === 'object' ? before.pwDays : {};
+  const beforeUsed = Number(beforeDays[today]) || 0;
+  const days = s.pwDays && typeof s.pwDays === 'object' ? { ...s.pwDays } : {};
+  if ((Number(days[today]) || 0) === beforeUsed + 1) {
+    if (beforeUsed === 0) delete days[today];
+    else days[today] = beforeUsed;
+    s.pwDays = days;
+  }
+  if (Number(s.lastDeliveryAt) === attemptedAt) {
+    if (before.lastDeliveryAt === undefined) delete s.lastDeliveryAt;
+    else s.lastDeliveryAt = before.lastDeliveryAt;
+  }
+  if (ideaAdjusted && Number(s.pwIdeaAt) === attemptedAt) {
+    if (before.pwIdeaAt === undefined) delete s.pwIdeaAt;
+    else s.pwIdeaAt = before.pwIdeaAt;
+  }
+  const beforeNotified = before.pwNotified && typeof before.pwNotified === 'object' ? before.pwNotified : {};
+  const notified = s.pwNotified && typeof s.pwNotified === 'object' ? { ...s.pwNotified } : {};
+  let touched = false;
+  for (const id of dueIds) {
+    if (Number(notified[id]) === attemptedAt) {
+      if (Object.prototype.hasOwnProperty.call(beforeNotified, id)) notified[id] = beforeNotified[id];
+      else delete notified[id];
+      touched = true;
+    }
+  }
+  if (touched) s.pwNotified = notified;
+  if (testSlotKey && s.pwSlots && typeof s.pwSlots === 'object' && Object.prototype.hasOwnProperty.call(s.pwSlots, testSlotKey)) {
+    const slots = { ...s.pwSlots };
+    delete slots[testSlotKey];
+    s.pwSlots = slots;
+  }
+  if (backoff) s.lastFailureAt = Date.now();
+  return saveState(s);
+}
+
 function fmtDueShort(iso) {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? fmtToronto(t) : String(iso ?? '');
@@ -342,6 +452,9 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
       return;
     }
     const now0 = Date.now();
+    // 投递刚失败过：预算已退，但先歇 5 分钟再试，避免每分钟都去敲一遍失败的门
+    const failedAt = Number(state0.lastFailureAt) || 0;
+    if (failedAt > 0 && now0 - failedAt < DELIVERY_FAILURE_BACKOFF_MS) return;
     // 想法拍起算：升级后第一次 tick 记下基线，满 3 天才拍第一拍
     if (!(Number(state0.pwIdeaAt) > 0)) {
       state0.pwIdeaAt = now0;
@@ -407,6 +520,17 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
       }
       return;
     }
+    // 主人（或其他会话）正在忙、刚发过消息、或刚忙完还在安静期：先让路，不抢麦
+    const blocker = await otherSessionBlocker(ctx, sessionId, runtime, now0, lifeSignal);
+    if (lifeSignal?.aborted) return;
+    if (blocker) {
+      if (runtime && runtime.lastSkipSig !== 'other') {
+        runtime.lastSkipSig = 'other';
+        writeNote({ kind: due.length ? 'wish' : 'idea', result: 'skipped', reason: otherBlockerReason(blocker), budgetDelta: 0 });
+        runtime.lastHeartbeat = '其他会话正活跃，这一拍先让路';
+      }
+      return;
+    }
 
     // 投递前再确认一遍（等会话期间我可能已经把它结账/改期了）
     let fresh;
@@ -415,6 +539,7 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
     } catch {
       return;
     }
+    const beforeReserve = structuredClone(fresh);
     const ledger2 = readIntentLedger();
     if (!ledger2.ok) return;
     const now1 = Date.now();
@@ -427,7 +552,8 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
       if (!ideaNow) return;
     }
     if (now1 - (Number(fresh.lastDeliveryAt) || 0) < DELIVERY_COOLDOWN_MS) return;
-    const reserved = reserveWakeBudget(fresh, { today: dayKeyOf(now1), slotKey: '' });
+    const todayKey = dayKeyOf(now1);
+    const reserved = reserveWakeBudget(fresh, { today: todayKey, slotKey: '' });
     if (!reserved) return;
     const deliveredAt = Date.now();
     const notify = { ...(reserved.state.pwNotified && typeof reserved.state.pwNotified === 'object' ? reserved.state.pwNotified : {}) };
@@ -437,11 +563,17 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
     reserved.state.lastDeliveryAt = deliveredAt;
     // 想法拍到点就记这一拍；若它已到点却让位给了刚到期的心愿，也顺延 3 天，免得一分钟内连叫两拍
     if (ideaNow || (Number(fresh.pwIdeaAt) > 0 && Number(fresh.pwIdeaAt) + IDEA_GAP_MS <= now1)) reserved.state.pwIdeaAt = deliveredAt;
+    reserved.state.lastFailureAt = 0;
     if (!saveState(reserved.state)) {
       if (runtime) runtime.lastHeartbeat = '心愿拍预算写盘失败，跳过';
       return;
     }
 
+    const dueIds = dueNow.map((it) => it.id);
+    const ideaAdjusted = Number(reserved.state.pwIdeaAt) === deliveredAt;
+    const refundThisWake = (backoff) => refundWakeReservation({
+      before: beforeReserve, attemptedAt: deliveredAt, today: todayKey, dueIds, ideaAdjusted, backoff,
+    });
     const text = ideaNow ? composeIdeaText() : composeHeartbeatText({ wishes: dueNow });
     try {
       if (lifeSignal?.aborted) throw Object.assign(new Error(`${PLUGIN_TAG}: 插件已卸载`), { code: 'cancelled' });
@@ -453,7 +585,7 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
           runtime.lastSkipSig = '';
         }
       } else {
-        writeNote({ kind: 'wish', sessionId, result: 'wake', ids: dueNow.map((it) => it.id), titles: dueNow.map((it) => it.title), budgetDelta: 1 });
+        writeNote({ kind: 'wish', sessionId, result: 'wake', ids: dueIds, titles: dueNow.map((it) => it.title), budgetDelta: 1 });
         if (runtime) {
           runtime.lastHeartbeat = `心愿拍 → 已唤醒 ${dueNow.length} 条（会话 ${sessionId.slice(0, 8)}）`;
           runtime.lastSkipSig = '';
@@ -461,17 +593,14 @@ async function tickHeartbeat(ctx, runtime, lifeSignal) {
       }
     } catch (err) {
       if (lifeSignal?.aborted || err?.code === 'cancelled') {
-        writeNote({ kind: ideaNow ? 'idea' : 'wish', sessionId, result: 'cancelled', ids: dueNow.map((it) => it.id), budgetDelta: 1 });
+        const refunded = refundThisWake(false);
+        writeNote({ kind: ideaNow ? 'idea' : 'wish', sessionId, result: 'cancelled', ids: dueIds, budgetDelta: refunded ? 0 : 1 });
         return;
       }
-      // 会话可能刚被删掉：清掉记录，下一条心愿会自动重建
-      const look2 = loadState().heartbeatSessionId;
-      if (look2 === sessionId) {
-        const s = loadState();
-        s.heartbeatSessionId = '';
-        saveState(s);
-      }
-      writeNote({ kind: ideaNow ? 'idea' : 'wish', sessionId, result: 'fail', error: String(err?.message ?? err).slice(0, 200), ids: dueNow.map((it) => it.id), budgetDelta: 1 });
+      // 只有会话真的不在了才清记录；1 次投递失败退回这次预算，5 分钟后再试
+      await forgetHeartbeatIfMissing(ctx, sessionId, lifeSignal);
+      const refunded = refundThisWake(true);
+      writeNote({ kind: ideaNow ? 'idea' : 'wish', sessionId, result: 'fail', error: String(err?.message ?? err).slice(0, 200), ids: dueIds, budgetDelta: refunded ? 0 : 1 });
       if (runtime) runtime.lastHeartbeat = '心愿拍唤醒失败';
     }
   } finally {
@@ -527,7 +656,7 @@ function statusSummary() {
       '模式：心愿驱动，每 60 秒翻一次我自己的账本；有到期心愿就为心愿叫醒，没有就等想法拍到点，两者都没有就不叫醒、不投消息、不烧 token，也不截屏、不看主人的屏幕。\n' +
       `${ledgerLine}\n` +
       `${ideaLine}\n` +
-      `规则：同一条心愿叫过后 ${Math.round(REWAKE_GAP_MS / 3600_000)} 小时内不重复叫；今日已用 ${(state.pwDays && state.pwDays[dayKeyOf(Date.now())]) || 0}/${HEARTBEAT_DAILY_BUDGET}。\n` +
+      `规则：同一条心愿叫过后 ${Math.round(REWAKE_GAP_MS / 3600_000)} 小时内不重复叫；其他会话正忙或刚忙完会先让路，安静 ${Math.round(OTHER_SESSION_QUIET_MS / 60_000)} 分钟再叫；投递失败或取消不扣预算，${Math.round(DELIVERY_FAILURE_BACKOFF_MS / 60_000)} 分钟后再试；今日已用 ${(state.pwDays && state.pwDays[dayKeyOf(Date.now())]) || 0}/${HEARTBEAT_DAILY_BUDGET}。\n` +
       `记心愿：pet_intent add title=… why=… due=…（owner=xiaojing）；结账 pet_intent done id=…。\n` +
       `最近记录：\n${notes.length ? notes.map(line).join('\n') : '（无）'}`,
   };
@@ -553,10 +682,14 @@ async function testHeartbeat(ctx, runtime, lifeSignal) {
     } catch {
       return { ok: false, reason: '状态文件不可用', sessionId };
     }
+    const beforeReserve = structuredClone(fresh);
     const now = Date.now();
-    const reserved = reserveWakeBudget(fresh, { today: dayKeyOf(now), slotKey: `${slotKeyOf(now)} test-${now}` });
+    const todayKey = dayKeyOf(now);
+    const testSlotKey = `${slotKeyOf(now)} test-${now}`;
+    const reserved = reserveWakeBudget(fresh, { today: todayKey, slotKey: testSlotKey });
     if (!reserved) return { ok: false, reason: '今日预算已满', sessionId };
     reserved.state.lastDeliveryAt = now;
+    reserved.state.lastFailureAt = 0;
     if (!saveState(reserved.state)) return { ok: false, reason: '状态写盘失败', sessionId };
     const text = composeHeartbeatText({
       wishes: [{ id: '（测试，不用结账）', title: '测试：验证心愿拍能把话送到小鲸心跳会话', why: '这是 whale_pulse action=test 手动发的，不是真到点', dueAt: new Date(now).toISOString() }],
@@ -565,7 +698,11 @@ async function testHeartbeat(ctx, runtime, lifeSignal) {
     try {
       await deliverHeartbeat(ctx, sessionId, text, lifeSignal);
     } catch (err) {
-      writeNote({ kind: 'heartbeat-test', sessionId, result: 'fail', error: String(err?.message ?? err).slice(0, 200), budgetDelta: 1 });
+      const refunded = refundWakeReservation({
+        before: beforeReserve, attemptedAt: now, today: todayKey, dueIds: [], ideaAdjusted: false, testSlotKey,
+        backoff: !(lifeSignal?.aborted),
+      });
+      writeNote({ kind: 'heartbeat-test', sessionId, result: 'fail', error: String(err?.message ?? err).slice(0, 200), budgetDelta: refunded ? 0 : 1 });
       return { ok: false, reason: '投递失败：' + String(err?.message ?? err).slice(0, 160), sessionId };
     }
     writeNote({ kind: 'wish-test', sessionId, result: 'wake', budgetDelta: 1 });
@@ -577,7 +714,7 @@ async function testHeartbeat(ctx, runtime, lifeSignal) {
 }
 
 function startLoop(ctx) {
-  const runtime = { lastError: '', lastHeartbeat: '' };
+  const runtime = { lastError: '', lastHeartbeat: '', lastOtherActiveAt: 0, lastSkipSig: '' };
   let disposed = false;
   const life = new AbortController();
   const timers = new Set();
@@ -617,7 +754,7 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'whale_pulse',
     description:
-      '小鲸心跳插件（dsh-whale-pulse）自检：心愿驱动——每 60 秒翻一次小鲸自己的心愿账本（大肥鱼/intents.json），有 owner=xiaojing 且到期的 pending/snoozed 条目就把到期心愿投进专用会话「小鲸心跳」叫醒小鲸去做；没有到期心愿时，每 3 天一拍「想法拍」（只在 09:00–21:00 Toronto 叫）唤小鲸想想有没有新想做的事、有就记进账本；两者都没有就什么都不发、不烧 token（不截屏、不看主人屏幕）。action=status 看专用会话、未结心愿、下一次想法拍和最近记录；action=preview 只预览此刻会发什么（不投递、不唤醒、不花额度）；action=test 立刻手动投一条测试消息验证通路（会真实唤醒并消耗一次预算）。',
+      '小鲸心跳插件（dsh-whale-pulse）自检：心愿驱动——每 60 秒翻一次小鲸自己的心愿账本（大肥鱼/intents.json），有 owner=xiaojing 且到期的 pending/snoozed 条目就把到期心愿投进专用会话「小鲸心跳」叫醒小鲸去做；没有到期心愿时，每 3 天一拍「想法拍」（只在 09:00–21:00 Toronto 叫）唤小鲸想想有没有新想做的事、有就记进账本；两者都没有就什么都不发、不烧 token（不截屏、不看主人屏幕）。其他会话正在忙或刚忙完时会让路；投递失败或取消会退回这次预算，过几分钟再试。action=status 看专用会话、未结心愿、下一次想法拍和最近记录；action=preview 只预览此刻会发什么（不投递、不唤醒、不花额度）；action=test 立刻手动投一条测试消息验证通路（会真实唤醒并消耗一次预算）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -686,3 +823,26 @@ export function apply(ctx) {
   warm.unref?.();
   ctx.effect(() => () => clearTimeout(warm));
 }
+
+// 仅供本地回归测试；不是插件生命周期的一部分
+export const __test = Object.freeze({
+  tickHeartbeat,
+  testHeartbeat,
+  statusSummary,
+  otherActivityState,
+  otherSessionBlocker,
+  refundWakeReservation,
+  reserveWakeBudget,
+  loadState,
+  saveState,
+  dayKeyOf,
+  composeIdeaText,
+  composeHeartbeatText,
+  statePath,
+  notesPath,
+  HEARTBEAT_DAILY_BUDGET,
+  OTHER_SESSION_QUIET_MS,
+  DELIVERY_FAILURE_BACKOFF_MS,
+  REWAKE_GAP_MS,
+  IDEA_GAP_MS,
+});
