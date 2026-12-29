@@ -1,13 +1,13 @@
 # dsh-whale-pulse
 
-[中文](README.md) · Version 0.9.0 · [Changelog](CHANGELOG.md)
+[中文](README.md) · Version 0.9.1 · [Changelog](CHANGELOG.md)
 
 ## 1. Plugin features
 
 `dsh-whale-pulse` gives an agent inside DSH a "wish beat + idea beat": instead of waking the agent on a fixed clock schedule, it lets the agent spend idle moments pursuing wishes it wrote down, or occasionally think of something new it wants to try. In this README, `（xxxx）` stands for a value you must replace with your own path, timezone, or identifier.
 
 - **Wish beat**: every 60 seconds the plugin reads the wish ledger (the JSON shape written by the `pet_intent` tool/plugin). Only due `pending` / `snoozed` entries with `owner=xiaojing` are delivered into the dedicated session (default title "小鲸心跳"); the same wish is not repeated within 3 hours, and there are at most 6 automatic wake-ups per day.
-- **Idea beat**: when no wish is due, once every 3 days during daytime 09:00–21:00 in the default timezone `America/Toronto`, it invites the agent to think of something new and record it in the ledger; nothing is forced. **The default timezone is the author's; if you are in another timezone the idea window still follows it — change `DEFAULT_TZ` in the source (`（xxxx）`) if you need local daytime.**
+- **Idea beat**: when no wish is due, once every 3 days during daytime 09:00–21:00 in the timezone from the `DEFAULT_TZ` constant in the source (the author's location is replaced with `（xxxx）`), it invites the agent to think of something new and record it in the ledger; nothing is forced. **The default timezone is the author's; if you are in another timezone the idea window still follows it — change `DEFAULT_TZ` in the source (`（xxxx）`) if you need local daytime.**
 - **Quiet and token-free by default**: when neither beat is due, nothing is sent, nothing wakes up, and no session is created. It does not take screenshots, inspect the screen, or invoke Python.
 - **Yields to active sessions**: if the owner is chatting in another session or another session is running, this beat steps aside. It also waits when another session got a message within the last 3 minutes, or just finished and is inside a 3-minute quiet period. If the session list cannot be read, it skips this beat and checks again next minute. Yielding costs no budget and marks no wish as notified; due wishes are still delivered once things are quiet.
 - **`whale_pulse` tool**: `status` shows the dedicated session, open wishes, next beat, and recent records; `preview` shows what would be sent right now without sending (no wake-up, no quota); `test` sends a real test message to verify the path (it wakes the session and consumes one daily budget slot).
@@ -46,7 +46,7 @@
    - `whale_pulse {action:"status"}`: dedicated session, open wishes, next beat, recent records;
    - `whale_pulse {action:"preview"}`: preview only, no delivery, no budget spent;
    - `whale_pulse {action:"test"}`: manually deliver a test message (it really wakes the session and consumes one daily budget slot).
-6. **About fixed identifiers**: the current version fixes the agent owner key to `xiaojing`, the default dedicated session title to "小鲸心跳", and the default timezone to `America/Toronto`. Other users can work directly by setting `owner: "xiaojing"` on their own entries (or changing the `owner !== 'xiaojing'` check in the source); to change the default title/timezone/directory, edit the constants near the top of `index.js` (`DEFAULT_TZ`, `HEARTBEAT_SESSION_TITLE`, and the path constants, `（xxxx）`) and reinstall/restart.
+6. **About fixed identifiers**: the current version fixes the agent owner key to `xiaojing`, the default dedicated session title to "小鲸心跳", and takes the default timezone from the source constant `DEFAULT_TZ` (the author's location is replaced with `（xxxx）`). Other users can work directly by setting `owner: "xiaojing"` on their own entries (or changing the `owner !== 'xiaojing'` check in the source); to change the default title/timezone/directory, edit the constants near the top of `index.js` (`DEFAULT_TZ`, `HEARTBEAT_SESSION_TITLE`, and the path constants, `（xxxx）`) and reinstall/restart.
 
 ### Let another AI install and uninstall it for you
 
@@ -108,7 +108,7 @@ Check in order:
 2. **Entry eligibility**: `owner` must be `xiaojing` as fixed in the current source (not your display name); `status` must be `pending` or `snoozed` (`done` / `abandoned` are never called); `dueAt` must be parseable and not in the future.
 3. **Yielding to other sessions**: if the owner or another session is running, or another session got a message or just finished within 3 minutes, the beat skips; recent records in `status` show why. Due wishes are still delivered once it is quiet.
 4. **Budget**: automatic wake-ups are capped at 6 per day; the same wish is not repeated within 3 hours unless the wish was updated. `status` shows today's usage.
-5. **Idea beat**: fires only during 09:00–21:00 in the default timezone `America/Toronto`; users elsewhere who want local daytime should change `DEFAULT_TZ` in the source (for example to `Asia/Shanghai`) and reinstall/restart. If the idea beat has not started yet (fresh install), its start is set when the first delivery/state advance happens; see `status` for the next beat.
+5. **Idea beat**: fires only during 09:00–21:00 in the timezone from `DEFAULT_TZ` in the source; users elsewhere who want local daytime should change `DEFAULT_TZ` in the source (for example to `Asia/Shanghai`) and reinstall/restart. If the idea beat has not started yet (fresh install), its start is set when the first delivery/state advance happens; see `status` for the next beat.
 
 ### 3. Delivery fails, budget seems consumed, or wake-ups repeat
 
@@ -118,7 +118,7 @@ Check in order:
 
 ### 4. Dedicated session name/owner does not match your environment (most common for other users)
 
-- The current version fixes `owner` to `xiaojing`, the dedicated session title to "小鲸心跳", the default timezone to `America/Toronto`, and the default ledger directory includes the original author's workspace name. **Other users using it unchanged will see "no entries for me" or an unexpected session name.**
+- The current version fixes `owner` to `xiaojing`, the dedicated session title to "小鲸心跳", takes the default timezone from the source constant `DEFAULT_TZ` (the author's location is replaced with `（xxxx）`), and the default ledger directory includes the original author's workspace name. **Other users using it unchanged will see "no entries for me" or an unexpected session name.**
 - Minimal fix: set `owner` to `xiaojing` on your own ledger entries and set `WHALE_PULSE_INTENTS` to your ledger. Fully generic fix: change `DEFAULT_TZ`, `HEARTBEAT_SESSION_TITLE`, the `owner !== 'xiaojing'` check, and the default path constants in `index.js` (`（xxxx）`), then fully restart DSH. Back up the source before editing.
 
 ### 5. Prompt/path leaks or accidental changes after handing off to another AI
